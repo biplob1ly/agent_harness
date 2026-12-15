@@ -50,7 +50,7 @@ bot> Annual plans can be refunded in full within 30 days of purchase [refunds#1]
 More things to try in the chat: `Remember that my city is Paris` (long-term memory),
 `What is (12.5 * 8) + 20?` (calculator), `Our revenue grew from 120 to 150, what is the growth percent?`
 (loads a skill, then uses a skill-gated tool), `Compare the Pro and Free rate limits` (delegates to subagents).
-No `.env`, or `python3 app.py --mock`, runs everything offline against the scripted `MockLLM`.
+No `.env`, or `uv run python app.py --mock`, runs everything offline against the scripted `MockLLM`.
 
 ## Configure the model
 
@@ -168,7 +168,7 @@ flowchart LR
 
 ## How the evals work
 
-`python3 evals/run_evals.py` runs **19 checks in about a second with no network**, because by default the
+`uv run python evals/run_evals.py` runs **19 checks in about a second with no network**, because by default the
 model is the scripted `MockLLM`. That is deliberate: the evals first prove the *harness* is correct
 (plumbing, budgets, isolation, gating), independent of any model's mood.
 
