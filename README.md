@@ -12,26 +12,31 @@ OpenAI, Anthropic, or an offline mock) through one `.env` file.
 
 ## Quick start
 
-Requirements: Python 3.9+ (developed on 3.9.6) and, for a real model, network access to an LLM server.
-There is nothing to `pip install` unless you use the Anthropic provider.
+Requirements: [uv](https://docs.astral.sh/uv/getting-started/installation/) (it also fetches a suitable Python,
+3.9 or newer; tested on 3.9 and 3.12) and, for a real model, network access to an LLM server.
+The harness has **no runtime dependencies**; the only optional one is the `anthropic` SDK for that provider.
 
 ```bash
-# 1. get the code and (optionally) an isolated environment
-cd agent_harness
-python3 -m venv .venv && source .venv/bin/activate
+# 1. get the code and create the environment (.venv, from pyproject.toml / uv.lock)
+git clone https://github.com/biplob1ly/agent_harness.git && cd agent_harness
+uv sync                        # add `--extra anthropic` if you will use LLM_PROVIDER=anthropic
 
 # 2. verify the harness itself: 19 checks, offline, deterministic, ~1 second
-python3 evals/run_evals.py
+uv run python evals/run_evals.py
 
 # 3. point it at a model
-cp .env.example .env          # then edit; the default block targets the vLLM server below
+cp .env.example .env           # then edit; the default block targets the vLLM server below
 
 # 4. ask a question (answers from the bundled knowledge base in data/kb/)
-python3 app.py --ask "What is the refund window for annual plans?" --trace
+uv run python app.py --ask "What is the refund window for annual plans?" --trace
 
 # 5. or chat interactively
-python3 app.py
+uv run python app.py
 ```
+
+`uv run` uses the project's `.venv` automatically, so there is nothing to activate. Without uv:
+`python3 -m venv .venv && source .venv/bin/activate`, then use `python` in place of `uv run python`
+(`pip install anthropic` only if needed).
 
 Expected output of step 4 with a real model (the tool call is shown because of `--trace`):
 
@@ -50,7 +55,7 @@ No `.env`, or `python3 app.py --mock`, runs everything offline against the scrip
 ## Configure the model
 
 All model selection lives in `.env` (copy of [.env.example](.env.example); git-ignored). Real environment
-variables override the file, so `LLM_NAME=other-model python3 app.py` is a one-off switch.
+variables override the file, so `LLM_NAME=other-model uv run python app.py` is a one-off switch.
 
 | Variable | Meaning |
 |---|---|
@@ -73,7 +78,7 @@ LLM_API_KEY=dummy
 LLM_PROVIDER=ollama
 LLM_NAME=gemma4:31b
 
-# Anthropic (needs `pip install anthropic`)
+# Anthropic (needs `uv sync --extra anthropic`)
 LLM_PROVIDER=anthropic
 LLM_NAME=claude-sonnet-5-5
 LLM_API_KEY=sk-ant-...
@@ -204,12 +209,12 @@ flowchart LR
 Commands:
 
 ```bash
-python3 evals/run_evals.py                              # offline, deterministic
-python3 evals/run_evals.py --out base.json              # save a report
-python3 evals/run_evals.py --baseline base.json         # after a change: lists cases that passed before and fail now; exit 1
-python3 evals/run_evals.py --real                       # same cases against the model in .env
-python3 evals/run_evals.py --real --repeat 3            # pass^3: a case passes only if all 3 runs pass
-python3 evals/run_evals.py --real --only memory,orchestration   # subset by id substring (skips the retrieval table)
+uv run python evals/run_evals.py                              # offline, deterministic
+uv run python evals/run_evals.py --out base.json              # save a report
+uv run python evals/run_evals.py --baseline base.json         # after a change: lists cases that passed before and fail now; exit 1
+uv run python evals/run_evals.py --real                       # same cases against the model in .env
+uv run python evals/run_evals.py --real --repeat 3            # pass^3: a case passes only if all 3 runs pass
+uv run python evals/run_evals.py --real --only memory,orchestration   # subset by id substring (skips the retrieval table)
 ```
 
 **What `--real` means.** The cases were written against the mock's behaviour, so they are strict about
@@ -231,6 +236,7 @@ Caveats: 12 retrieval queries is a smoke test, and deltas under ~10 points are n
 ## Layout
 
 ```
+pyproject.toml, uv.lock project metadata and locked environment (uv)
 app.py                  chat CLI (reads .env)
 .env.example            model configuration template
 harness/core.py         Message, Session, SystemPrompt (cache boundary), turn grouping

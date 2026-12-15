@@ -7,7 +7,7 @@ Three implementations (build them from environment/.env with harness.config.make
   AnthropicLLM to measure the real thing.
 - OpenAICompatLLM: any OpenAI chat-completions server (vLLM, Ollama /v1, LM Studio, OpenAI...).
   Pure stdlib (urllib), so no SDK dependency.
-- AnthropicLLM: thin adapter for the Anthropic Messages API (requires `pip install anthropic`;
+- AnthropicLLM: thin adapter for the Anthropic Messages API (requires `uv sync --extra anthropic`;
   untested here).
 """
 from __future__ import annotations

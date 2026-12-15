@@ -242,7 +242,7 @@ flowchart TB
 **Eval the harness, then the model.** By default the suite uses `MockLLM`, a rule-based policy. That makes 19 checks run in about a second and be perfectly repeatable, which tests plumbing: budgets, isolation, gating, limits. It says nothing about model quality. Then:
 
 ```bash
-python3 evals/run_evals.py --real --repeat 3     # model from .env
+uv run python evals/run_evals.py --real --repeat 3     # model from .env
 ```
 
 runs the same cases against a real model. Three habits matter once the model is real:
@@ -270,8 +270,8 @@ Agents decay in ways ordinary services do not. The model changes, your documents
 **Gate changes with the suite.** Before merging: run the offline suite (seconds), then `--real --repeat 3` for anything touching prompts or tools, then compare with the saved baseline:
 
 ```bash
-python3 evals/run_evals.py --out baseline.json                  # on main
-python3 evals/run_evals.py --baseline baseline.json             # on your branch; exit 1 on regression
+uv run python evals/run_evals.py --out baseline.json                  # on main
+uv run python evals/run_evals.py --baseline baseline.json             # on your branch; exit 1 on regression
 ```
 
 **Pin and canary model versions.** Never point production at a floating alias. When a provider deprecates a model, or you move from one self-hosted checkpoint to another, run the real-model suite on the candidate first, read the diff of failures (not just the headline number), and roll out to a slice of traffic. Swapping `LLM_NAME` is trivial here; knowing it is safe is the work.
@@ -309,10 +309,11 @@ When starting a new agent, answer these in order. The first answer that says "no
 ## 7. Try it
 
 ```bash
+uv sync
 cp .env.example .env                       # LLM_PROVIDER / LLM_ENDPOINT / LLM_NAME / LLM_API_KEY
-python3 evals/run_evals.py                 # prove the harness (offline)
-python3 app.py --ask "What is the refund window for annual plans?" --trace
-python3 evals/run_evals.py --real          # measure your model
+uv run python evals/run_evals.py                 # prove the harness (offline)
+uv run python app.py --ask "What is the refund window for annual plans?" --trace
+uv run python evals/run_evals.py --real          # measure your model
 ```
 
 Read the code in this order and each file will be one idea: `core.py` (types), `agent.py` (loop), `tools.py`, `context.py`, `retrieval.py`, `memory.py`, `skills.py`, `factory.py`, `llm.py`, `config.py`, then `evals/run_evals.py`. The comments at the top of each module record the decision and the alternative that was rejected, which is the real subject of this article.

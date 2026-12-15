@@ -1,5 +1,5 @@
-"""Eval suite. Run:  python3 evals/run_evals.py [--baseline prev.json] [--out report.json]
-                    python3 evals/run_evals.py --real [--repeat 3]   # same cases, model from .env
+"""Eval suite. Run:  uv run python evals/run_evals.py [--baseline prev.json] [--out report.json]
+                    uv run python evals/run_evals.py --real [--repeat 3]   # same cases, model from .env
 
 Three layers, cheapest and most deterministic first:
   1. Component evals  - retrieval recall/MRR, memory semantics, context budget. No model needed.

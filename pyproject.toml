@@ -1,0 +1,13 @@
+[project]
+name = "agent-harness"
+version = "0.1.0"
+description = "Stdlib-only reference agent harness: context, tools, memory, retrieval, skills, orchestration, evals."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []  # the harness itself needs nothing beyond the standard library
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40"]  # only for LLM_PROVIDER=anthropic
+
+[tool.uv]
+package = false  # an application, not an installable library: run scripts from the repo root

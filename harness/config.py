@@ -10,7 +10,7 @@ Provider notes
 - `openai` means "speaks the OpenAI chat-completions protocol": vLLM, Ollama's /v1, LM Studio,
   llama.cpp server, OpenAI itself, most gateways. `vllm` / `openai-compatible` are aliases.
 - `ollama` is the same protocol with Ollama's local defaults filled in (endpoint, dummy key).
-- Real environment variables win over .env, so `LLM_NAME=x python3 app.py` is a one-off override.
+- Real environment variables win over .env, so `LLM_NAME=x uv run python app.py` is a one-off override.
 - Lookup order for .env: $HARNESS_ENV_FILE, ./.env, then the repo root's .env.
 """
 from __future__ import annotations

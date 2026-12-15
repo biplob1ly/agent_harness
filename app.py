@@ -1,4 +1,4 @@
-"""Tiny chat CLI.  python3 app.py [--user alice] [--db memory.sqlite] [--mock] [--ask "question"]
+"""Tiny chat CLI.  uv run python app.py [--user alice] [--db memory.sqlite] [--mock] [--ask "question"]
 
 The model comes from .env / environment (see .env.example and harness/config.py):
 LLM_PROVIDER=mock|openai|ollama|anthropic. With no .env the offline MockLLM is used.
