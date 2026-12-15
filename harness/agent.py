@@ -1,0 +1,136 @@
+"""The agent loop: build context -> call model -> run tools -> repeat until a final answer.
+
+Engineering decisions (and the alternatives rejected)
+- A plain while-loop over model/tool turns, not a graph framework. The model is the planner;
+  the harness only enforces limits. Add explicit state machines later only where the workflow is
+  genuinely fixed (e.g. approval flows).
+- Hard limits everywhere: max_steps, per-tool timeout, duplicate-call detection. An agent without
+  them is an unbounded cost/latency function. When the step budget runs out we still return an
+  answer (force_text) instead of an error: partial progress beats a stack trace.
+- Read-only tool calls in the same step run in parallel; anything with side effects runs
+  sequentially, in order.
+- Everything is traced (events list): you cannot improve or eval what you cannot see.
+"""
+from __future__ import annotations
+
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+from dataclasses import dataclass, field
+
+from .context import ContextBuilder
+from .llm import LLM
+from .memory import MemoryStore
+from .tools import ToolRegistry, ToolResult
+from .core import Message, Session, ToolCall, group_turns
+
+
+@dataclass
+class TurnResult:
+    answer: str
+    steps: int
+    stopped_reason: str  # "final" | "max_steps" | "loop"
+    events: list[dict] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def tool_names(self) -> list[str]:
+        return [e["name"] for e in self.events if e["type"] == "tool"]
+
+
+class Agent:
+    def __init__(self, llm: LLM, registry: ToolRegistry, context: ContextBuilder, name: str = "lead",
+                 allow: set[str] | None = None, max_steps: int = 8, approver=None, memory: MemoryStore | None = None):
+        self.llm, self.registry, self.context = llm, registry, context
+        self.name, self.allow, self.max_steps, self.approver, self.memory = name, allow, max_steps, approver, memory
+
+    # ---------------------------------------------------------------- tool execution
+    def _run_calls(self, calls: list[ToolCall], session: Session, visible) -> list[ToolResult]:
+        by_name = {t.name: t for t in visible}
+
+        def run(c: ToolCall) -> ToolResult:
+            return self.registry.execute(c, session, visible, self.approver)
+
+        def timeout_of(c: ToolCall) -> float:
+            return by_name[c.name].timeout_s if c.name in by_name else 5.0
+
+        parallel = len(calls) > 1 and all(c.name in by_name and by_name[c.name].read_only for c in calls)
+        ex = ThreadPoolExecutor(max_workers=len(calls) if parallel else 1)
+        try:
+            if parallel:  # fan out, collect in ORIGINAL order (tool_results must match tool_calls)
+                futs = [ex.submit(run, c) for c in calls]
+                out = []
+                for c, f in zip(calls, futs):
+                    try:
+                        out.append(f.result(timeout=timeout_of(c)))
+                    except FutTimeout:
+                        out.append(ToolResult(f"Error: tool '{c.name}' timed out", True))
+                return out
+            out = []
+            for c in calls:
+                try:
+                    out.append(ex.submit(run, c).result(timeout=timeout_of(c)))
+                except FutTimeout:
+                    out.append(ToolResult(f"Error: tool '{c.name}' timed out", True))
+            return out
+        finally:
+            # Python threads can't be killed: a timed-out tool keeps running in the background.
+            # Real deployments run risky tools in a subprocess/container so they CAN be killed.
+            ex.shutdown(wait=False)
+
+    # ------------------------------------------------------------------------ the loop
+    def run_turn(self, session: Session, user_text: str) -> TurnResult:
+        session.add(Message("user", user_text))
+        events: list[dict] = []
+        seen: dict[str, str] = {}  # (name,args) -> result: repeated identical calls are wasted money
+        dupes = tin = tout = 0
+        for step in range(1, self.max_steps + 2):
+            last = step > self.max_steps
+            visible = self.registry.visible(session, self.allow)
+            ctx = self.context.build(session, visible, user_text)
+            events.append({"type": "context", "step": step, "agent": self.name, **ctx.report})
+            t0 = time.time()
+            resp = self.llm.complete(ctx.system, ctx.messages, ctx.tools, force_text=last)
+            tin, tout = tin + resp.input_tokens, tout + resp.output_tokens
+            events.append({"type": "llm", "step": step, "agent": self.name, "latency": time.time() - t0,
+                           "n_tool_calls": len(resp.tool_calls)})
+
+            if not resp.tool_calls or last:
+                session.add(Message("assistant", resp.text))
+                return TurnResult(resp.text, step, "max_steps" if last and resp.tool_calls else "final", events, tin, tout)
+
+            session.add(Message("assistant", resp.text, tool_calls=resp.tool_calls))
+            fresh: list[ToolCall] = []
+            results: dict[str, ToolResult] = {}
+            for c in resp.tool_calls:
+                key = c.name + json.dumps(c.args, sort_keys=True)
+                if key in seen:
+                    dupes += 1
+                    results[c.id] = ToolResult(f"(duplicate call; same result as before) {seen[key]}")
+                else:
+                    fresh.append(c)
+            for c, r in zip(fresh, self._run_calls(fresh, session, visible)):
+                results[c.id] = r
+                seen[c.name + json.dumps(c.args, sort_keys=True)] = r.content
+            for c in resp.tool_calls:  # one tool message per call, same order as the calls
+                r = results[c.id]
+                session.add(Message("tool", r.content, tool_call_id=c.id, name=c.name))
+                events.append({"type": "tool", "step": step, "agent": self.name, "name": c.name, "args": c.args,
+                               "is_error": r.is_error, "latency": r.latency, "preview": r.content[:80]})
+            if dupes >= 2:  # model is spinning; stop paying for it
+                session.add(Message("assistant", "I'm not making progress with these tools; here is what I have so far."))
+                return TurnResult(session.messages[-1].content, step, "loop", events, tin, tout)
+        raise AssertionError("unreachable")
+
+    # -------------------------------------------------------------------- session end
+    def end_session(self, session: Session) -> None:
+        """Consolidate: persist durable facts and a short episodic note. Runs after the user
+        leaves, never on the hot path (no latency cost, and extraction sees the whole session)."""
+        if not self.memory:
+            return
+        users = [m.content for m in session.transcript if m.role == "user"]
+        self.memory.extract_and_store(session.user_id, users)
+        if len(users) >= 2:
+            lines = [self.context.summarizer(g) for g in group_turns(session.transcript)[-5:]]
+            self.memory.add(session.user_id, "Past session: " + " ".join(lines)[:400], kind="episodic", importance=0.3)
