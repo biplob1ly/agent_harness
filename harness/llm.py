@@ -26,11 +26,19 @@ from .core import LLMResponse, Message, SystemPrompt, ToolCall
 
 
 class LLM(Protocol):
+    """The only thing the harness knows about a model. Implement this one method to add a provider.
+
+    complete(system, messages, tools) -> LLMResponse(text, tool_calls, input_tokens, output_tokens)
+    force_text=True means "the step budget is spent: answer in text, do not call tools".
+    """
+
     def complete(self, system: SystemPrompt, messages: list[Message], tools: list[ToolSpec], force_text: bool = False) -> LLMResponse: ...
 
 
 # ============================================================================ Anthropic
 class AnthropicLLM:
+    """Adapter for the Anthropic Messages API (via the `anthropic` SDK, imported lazily)."""
+
     def __init__(self, model: str | None = None, max_tokens: int = 1024, api_key: str | None = None, base_url: str | None = None):
         import anthropic  # imported lazily so the harness works without the SDK
 
@@ -40,6 +48,11 @@ class AnthropicLLM:
 
     @staticmethod
     def _convert(messages: list[Message]) -> list[dict]:
+        """Harness messages -> Anthropic format. Notable differences from OpenAI:
+        tool calls are `tool_use` content blocks on the assistant message, and tool RESULTS are
+        `tool_result` blocks inside a USER message. All results answering one assistant turn must
+        share a single user message, hence the merge below.
+        """
         out: list[dict] = []
         for m in messages:
             if m.role == "user":
@@ -48,7 +61,7 @@ class AnthropicLLM:
                 blocks = ([{"type": "text", "text": m.content}] if m.content else []) + [
                     {"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.args} for tc in m.tool_calls]
                 out.append({"role": "assistant", "content": blocks or m.content})
-            else:  # consecutive tool results must be merged into ONE user message
+            else:  # role == "tool"; consecutive tool results must be merged into ONE user message
                 block = {"type": "tool_result", "tool_use_id": m.tool_call_id, "content": m.content}
                 if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
                     out[-1]["content"].append(block)
@@ -57,6 +70,8 @@ class AnthropicLLM:
         return out
 
     def complete(self, system, messages, tools, force_text=False):
+        """One Messages API call. The stable prompt gets `cache_control` so it is cached across turns;
+        the dynamic part follows it uncached (see SystemPrompt)."""
         # cache_control marks the end of the stable prefix -> cached across turns.
         sys_blocks = [{"type": "text", "text": system.stable, "cache_control": {"type": "ephemeral"}}]
         if system.dynamic:
@@ -77,11 +92,16 @@ class LLMError(RuntimeError):
     """Transport/protocol failure talking to the model server (message includes the server's reply)."""
 
 
+# Matches Gemma-style "<|channel>thought ... <channel|>" and DeepSeek/Qwen-style "<think>...</think>" blocks.
+# re.S lets "." span newlines because reasoning is multi-line; non-greedy stops at the FIRST closing marker.
 _REASONING = re.compile(r"<\|channel\|?>.*?<channel\|>|<think>.*?</think>", re.S)
 
 
 def strip_reasoning(text: str) -> str:
-    """Drop chain-of-thought markers some models (Gemma, Qwen, DeepSeek) emit inline in `content`."""
+    """Drop chain-of-thought markers some models (Gemma, Qwen, DeepSeek) emit inline in `content`.
+
+    strip_reasoning("<|channel>thought\nuser wants X<channel|>The answer is 4.") -> "The answer is 4."
+    """
     return _REASONING.sub("", text).strip()
 
 
@@ -93,16 +113,28 @@ class OpenAICompatLLM:
     model answers in plain text and the agent simply never calls tools.
     """
 
-    RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+    RETRY_STATUS = {  # transient: timeout, rate limit, server errors. 400/401/404 are our bug: fail fast.
+        408, 429, 500, 502, 503, 504}
 
     def __init__(self, endpoint: str, model: str, api_key: str = "dummy", max_tokens: int = 1024,
                  temperature: float = 0.0, timeout: float = 120.0, retries: int = 2):
+        """endpoint: base URL INCLUDING /v1, e.g. "http://host:8000/v1". `timeout` is per HTTP request."""
         self.url = endpoint.rstrip("/") + "/chat/completions"
         self.model, self.api_key, self.max_tokens = model, api_key, max_tokens
         self.temperature, self.timeout, self.retries = temperature, timeout, retries
 
     @staticmethod
     def _convert(system: SystemPrompt, messages: list[Message]) -> list[dict]:
+        """Harness messages -> OpenAI chat format.
+
+          Message("assistant", "", tool_calls=[ToolCall("calculator", {"expression": "1+1"}, id="a1")])
+            -> {"role": "assistant", "content": None, "tool_calls": [{"id": "a1", "type": "function",
+                "function": {"name": "calculator", "arguments": "{\"expression\": \"1+1\"}"}}]}
+          Message("tool", "2", tool_call_id="a1")  -> {"role": "tool", "tool_call_id": "a1", "content": "2"}
+
+        `arguments` is a JSON STRING here (Anthropic uses an object). The system prompt is one message:
+        there is no cache-control in this protocol (vLLM's prefix caching is automatic server-side).
+        """
         out: list[dict] = [{"role": "system", "content": system.text}]
         for m in messages:
             if m.role == "assistant" and m.tool_calls:
@@ -116,6 +148,9 @@ class OpenAICompatLLM:
         return out
 
     def _post(self, payload: dict) -> dict:
+        """POST the payload and return parsed JSON. Retries 408/429/5xx and network errors with
+        exponential backoff (1.5s, 3s); other HTTP errors raise LLMError immediately, including the
+        server's message, which usually says exactly what is wrong (e.g. tool calling not enabled)."""
         req = urllib.request.Request(self.url, json.dumps(payload).encode(), {
             "Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
         for attempt in range(self.retries + 1):
@@ -136,6 +171,9 @@ class OpenAICompatLLM:
         raise AssertionError("unreachable")
 
     def complete(self, system, messages, tools, force_text=False):
+        """One chat-completions call. Tool schemas are sent as {"type":"function","function":{...}}.
+        With force_text the tools are omitted entirely (the portable way to forbid tool calls), and any
+        tool calls in the reply are ignored."""
         payload = {"model": self.model, "messages": self._convert(system, messages), "max_tokens": self.max_tokens,
                    "temperature": self.temperature}
         if tools and not force_text:  # step budget exhausted -> omit tools to demand a final answer
@@ -151,15 +189,16 @@ class OpenAICompatLLM:
             fn = tc.get("function", {})
             try:
                 args = json.loads(fn.get("arguments") or "{}")
-                if not isinstance(args, dict):
+                if not isinstance(args, dict):  # valid JSON but not an object, e.g. "[1,2]"
                     raise ValueError
             except ValueError:  # surfaces to the model as "missing required argument", which it can fix
                 args = {"_invalid_json": str(fn.get("arguments"))[:200]}
+            # Some servers omit the call id; generate one so the tool result can still be paired with it.
             calls.append(ToolCall(fn.get("name", ""), args, tc.get("id") or ToolCall("", {}).id))
         text = msg.get("content") or ""
         if isinstance(text, list):  # some servers return content parts
             text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
-        u = data.get("usage") or {}
+        u = data.get("usage") or {}  # usage can be absent; fall back to the heuristic so reports stay populated
         tin = u.get("prompt_tokens") or sum(count_tokens(m.get("content") or "") for m in payload["messages"])
         return LLMResponse(strip_reasoning(text), calls, tin, u.get("completion_tokens") or count_tokens(text))
 
@@ -169,6 +208,9 @@ _MATH = re.compile(r"[\d\.\(\)\s\+\-\*/%\^]+")
 
 
 def _math_expr(text: str) -> str | None:
+    """Longest arithmetic-looking span in free text, or None.
+    _math_expr("What is (12.5 * 8) + 20?") -> "(12.5 * 8) + 20";  _math_expr("hello 2024") -> None
+    (a candidate needs a digit AND an operator, so a bare year or phone number is ignored)."""
     cands = [c.strip() for c in _MATH.findall(text) if re.search(r"\d", c) and re.search(r"[\+\-\*/\^]", c)]
     return max(cands, key=len) if cands else None
 
@@ -178,13 +220,22 @@ class MockLLM:
     wave of tool calls at a time, then compose a final answer from the tool results."""
 
     def complete(self, system: SystemPrompt, messages: list[Message], tools: list[ToolSpec], force_text: bool = False) -> LLMResponse:
+        """Stateless: re-derives its position from the messages each call (like a real model must).
+
+        Latest user message -> plan (waves of tool calls) -> if a wave hasn't been executed yet, request
+        it; otherwise write the final answer from the tool results. Token counts are heuristic estimates.
+        """
         names = {t.name for t in tools}
+        # Find the latest user message; everything after it belongs to THIS turn (tool calls and results so far).
         idx = max(i for i, m in enumerate(messages) if m.role == "user")
         user, since = messages[idx].content, messages[idx + 1 :]
+        # `done` = (tool, args) pairs already requested this turn, used to decide which wave is next.
         done = [(tc.name, tuple(sorted(tc.args.items()))) for m in since if m.role == "assistant" for tc in m.tool_calls]
         results = [m for m in since if m.role == "tool"]
         sys = system.text
         waves = self._plan(user, sys, names) if tools and not force_text else []
+        # A plan is a list of "waves" (parallel tool-call batches). Emit the first wave not yet executed;
+        # when all are done, fall through and compose the final answer from the results.
         for wave in waves:
             if not all((n, tuple(sorted(a.items()))) in done for n, a in wave):
                 calls = [ToolCall(n, a) for n, a in wave]
@@ -194,8 +245,16 @@ class MockLLM:
 
     # ---- planning -----------------------------------------------------------------------
     def _plan(self, u: str, sys: str, names: set[str]) -> list[list[tuple[str, dict]]]:
+        """Intent -> plan, by regex. Returns waves of (tool, args).
+
+        "What is the refund window?"        -> [[("search_kb", {"query": ...})]]
+        "Compare refunds and rate limits"   -> [[("delegate", researcher/refunds), ("delegate", researcher/rate limits)]]
+        "grew from 120 to 150, percent?"    -> [[load_skill], [percent_change]]   (skill first: the tool is gated)
+        "Remember that my city is Paris"    -> [[("remember", {...})]]
+        Order of the rules matters: more specific intents are tested before the generic question rule.
+        """
         low = u.lower().strip()
-        if "ROLE: researcher" in sys:
+        if "ROLE: researcher" in sys:  # we ARE a subagent: the role prompt tells us what to do
             return [[("search_kb", {"query": re.sub(r"^(find facts about|research)\s*", "", low)})]]
         if m := re.match(r"(?i)remember (?:that )?(.+)", u.strip()):
             return [[("remember", {"text": m.group(1).strip().rstrip(".")})]]
@@ -206,6 +265,7 @@ class MockLLM:
         if (m := re.search(r"from (\d+(?:\.\d+)?) to (\d+(?:\.\d+)?)", low)) and re.search(r"growth|percent|change|%", low):
             old, new = float(m.group(1)), float(m.group(2))
             plan = []
+            # Skill gating in action: only load the skill if the tool isn't visible yet and the skill isn't already in the prompt.
             if "load_skill" in names and "## Skill: data-analysis" not in sys:
                 plan.append([("load_skill", {"name": "data-analysis"})])
             plan.append([("percent_change", {"old": old, "new": new})] if "percent_change" in names or plan
@@ -219,6 +279,8 @@ class MockLLM:
 
     # ---- answer composition -------------------------------------------------------------
     def _final(self, u: str, sys: str, results: list[Message]) -> str:
+        """Compose the answer from tool results (or from <memory> when no tool was needed).
+        Faithful on purpose: it only repeats what a tool returned, and says so when nothing was found."""
         if "ROLE: researcher" in sys:
             body = results[-1].content if results else "No relevant results found."
             return body.splitlines()[0] if body.strip() else "No relevant results found."
@@ -238,6 +300,8 @@ class MockLLM:
                 if c.startswith("No relevant"):
                     return "I couldn't find that in the knowledge base, so I won't guess."
                 return "According to the knowledge base: " + c.splitlines()[0]
+        # No tool results: maybe a question answerable from prefetched memory. Match only the REAL memory
+        # block ("Known about..."): the rules text also mentions "<memory>", so a bare tag search would misfire.
         block = re.search(r"<memory>\nKnown about.*?</memory>", sys, re.S)  # the rules text also mentions "<memory>"
         mem = re.findall(r"^- (.+)$", block.group(0), re.M) if block else []
         from .retrieval import tokenize

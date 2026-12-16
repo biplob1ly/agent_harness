@@ -32,6 +32,10 @@ _FACT = re.compile(r"\bmy ([a-z][a-z ]{1,30}?) (?:is|are|was) ([^.,;!?\n]+)", re
 
 @dataclass
 class Memory:
+    """One stored row. `key` (e.g. "city") is what lets a newer fact replace an older one; free-text
+    memories have key=None. `last_used` feeds recency decay and is refreshed when a duplicate is re-added.
+    """
+
     id: int
     user_id: str
     kind: str
@@ -45,7 +49,12 @@ class Memory:
 def extract_facts(text: str) -> list[tuple[str, str]]:
     """Heuristic fact extractor -> [(key, sentence)]. Intentionally conservative (precision over
     recall). In production replace with an LLM extraction call that returns structured JSON;
-    keep this as the offline/test fallback."""
+    keep this as the offline/test fallback.
+
+    extract_facts("my favorite language is Rust.")  -> [("favorite language", "user's favorite language is Rust")]
+    extract_facts("what is my city?")               -> []   (a question states nothing)
+    extract_facts("I like tea")                      -> []   (no "my X is Y" shape: missed on purpose)
+    """
     if text.strip().endswith("?"):
         return []  # questions state nothing
     out = []
@@ -56,11 +65,17 @@ def extract_facts(text: str) -> list[tuple[str, str]]:
 
 
 class MemoryStore:
+    """Per-user long-term memory in SQLite plus an in-memory hybrid index rebuilt lazily.
+
+    Thread-safe via `lock` (subagents run in threads). Rows are never deleted, only `active=0`.
+    """
+
     def __init__(self, path: str = ":memory:", half_life_days: float = 30.0):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = threading.RLock()  # subagents run in threads
         self.half_life = half_life_days
         self.embedder = HashEmbedder()
+        # user_id -> (index, {chunk_id: Memory}); popped on every write so the next read rebuilds it
         self._retrievers: dict[str, tuple[HybridRetriever, dict[str, Memory]] | None] = {}
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS mem (id INTEGER PRIMARY KEY, user_id TEXT, kind TEXT, text TEXT,"
@@ -69,8 +84,16 @@ class MemoryStore:
 
     # ---------------------------------------------------------------- write
     def add(self, user_id: str, text: str, kind: str = "semantic", importance: float = 0.5, key: str | None = None) -> Memory:
+        """Store a memory and return it. Three outcomes:
+
+        - keyed (explicit `key`, or "my X is Y" in `text`): older active rows with that key are
+          deactivated and the new row is inserted ("city: Austin" then "city: Tokyo" -> only Tokyo is live);
+        - free text nearly identical (cosine > 0.9) to an existing one: no new row; that row's
+          importance is nudged up and `last_used` refreshed, and it is returned;
+        - otherwise: a new row.
+        """
         with self.lock:
-            if key is None:
+            if key is None:  # let "my X is Y" phrasing supply the key and a normalised sentence
                 facts = extract_facts(text)
                 if facts:
                     key, text = facts[0]
@@ -92,6 +115,8 @@ class MemoryStore:
             return Memory(cur.lastrowid, user_id, kind, text, key, importance, now, now)
 
     def extract_and_store(self, user_id: str, user_texts: list[str]) -> int:
+        """Run extract_facts over user messages and store each hit (keyed, so they supersede).
+        Called at session end and just before compaction. Returns how many facts were stored."""
         n = 0
         for t in user_texts:
             for key, sentence in extract_facts(t):
@@ -100,6 +125,7 @@ class MemoryStore:
         return n
 
     def forget(self, user_id: str, memory_id: int) -> None:
+        """Soft-delete one memory. The user_id in the WHERE clause stops one user deleting another's row."""
         with self.lock:
             self.db.execute("UPDATE mem SET active=0 WHERE id=? AND user_id=?", (memory_id, user_id))
             self.db.commit()
@@ -107,6 +133,7 @@ class MemoryStore:
 
     # ----------------------------------------------------------------- read
     def _index(self, user_id: str):
+        """(retriever, {id: Memory}) over this user's ACTIVE rows, cached until the next write."""
         if self._retrievers.get(user_id) is None:
             rows = self.db.execute(
                 "SELECT id,user_id,kind,text,key,importance,created,last_used FROM mem WHERE user_id=? AND active=1", (user_id,)
@@ -117,16 +144,25 @@ class MemoryStore:
         return self._retrievers[user_id]
 
     def _nearest(self, user_id: str, text: str):
+        """The single most similar existing memory as [(Memory, Hit)], by vectors only (for dedupe)."""
         ret, mems = self._index(user_id)
         return [(mems[h.chunk.id], h) for h in ret.search(text, k=1, mode="dense")]
 
     def search(self, user_id: str, query: str, k: int = 5, min_bm25: float = 0.3, min_cosine: float = 0.45,
                kinds: tuple[str, ...] | None = None):
-        """Return [(Memory, score)] best-first. Thresholded: returning [] is a valid answer."""
+        """Return [(Memory, score)] best-first. Thresholded: returning [] is a valid answer.
+
+        score = relevance * (0.6 + 0.2*recency + 0.2*importance), where
+          relevance = 0.5*cosine + 0.5*bm25/(bm25+3)   (bm25 squashed into 0..1)
+          recency   = 0.5 ** (days_since_last_use / half_life)
+        so relevance dominates and recency/importance only re-rank among relevant memories (they can
+        never rescue an irrelevant one: those are dropped by the thresholds first).
+        Example: search("bob", "what city do I live in") -> [(Memory(text="user's city is Tokyo"), 0.41)]
+        """
         with self.lock:
             ret, mems = self._index(user_id)
             now, scored = time.time(), []
-            for h in ret.search(query, k=max(k * 2, 10)):
+            for h in ret.search(query, k=max(k * 2, 10)):  # over-fetch: kind filtering below may drop some
                 if h.bm25 < min_bm25 and h.cosine < min_cosine:
                     continue  # nothing lexically or semantically close
                 m = mems[h.chunk.id]
@@ -139,5 +175,6 @@ class MemoryStore:
             return scored[:k]
 
     def all(self, user_id: str) -> list[Memory]:
+        """Every ACTIVE memory for the user (used by tests and a "what do you remember?" view)."""
         with self.lock:
             return list(self._index(user_id)[1].values())

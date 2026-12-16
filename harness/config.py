@@ -25,14 +25,20 @@ _OLLAMA_DEFAULT = "http://localhost:11434/v1"
 
 
 def parse_env_line(line: str) -> tuple[str, str] | None:
-    """KEY=value, optional `export `, quotes, and trailing ` # comment` on unquoted values."""
+    """KEY=value, optional `export `, quotes, and trailing ` # comment` on unquoted values.
+
+    "LLM_PROVIDER=openai # ollama"  -> ("LLM_PROVIDER", "openai")     inline comment dropped
+    'LLM_NAME="a # b"'              -> ("LLM_NAME", "a # b")           quotes protect the "#"
+    "# note"  /  "" / "no equals"    -> None
+    A "#" only starts a comment when preceded by a space, so URLs like http://h/#frag survive.
+    """
     line = line.strip()
     if not line or line.startswith("#") or "=" not in line:
         return None
     key, _, val = line.partition("=")
     key = key.strip().removeprefix("export ").strip()
     val = val.strip()
-    if val[:1] in "\"'" and val.count(val[0]) >= 2:
+    if val[:1] in "\"'" and val.count(val[0]) >= 2:  # quoted: take what is between the quotes, ignore the rest
         val = val[1 : val.index(val[0], 1)]
     else:
         val = val.split(" #", 1)[0].strip()
@@ -40,7 +46,11 @@ def parse_env_line(line: str) -> tuple[str, str] | None:
 
 
 def load_dotenv(path: str | Path | None = None, override: bool = False) -> Path | None:
-    """Load a .env file into os.environ (stdlib only). Returns the file used, or None."""
+    """Load a .env file into os.environ (stdlib only). Returns the file used, or None.
+
+    Real environment variables win unless override=True, so `LLM_NAME=x uv run python app.py` works.
+    Only the FIRST file found is loaded (explicit path, else $HARNESS_ENV_FILE, ./.env, repo-root .env).
+    """
     candidates = [Path(path)] if path else [Path(p) for p in (os.environ.get("HARNESS_ENV_FILE"),) if p] + [Path.cwd() / ".env", ROOT / ".env"]
     for p in candidates:
         if p.is_file():
@@ -54,6 +64,8 @@ def load_dotenv(path: str | Path | None = None, override: bool = False) -> Path 
 
 @dataclass
 class LLMConfig:
+    """Resolved model settings. Plain data so tests and CLIs can build or tweak one directly."""
+
     provider: str = "mock"
     endpoint: str = ""
     name: str = ""
@@ -64,6 +76,8 @@ class LLMConfig:
 
     @classmethod
     def from_env(cls, provider: str | None = None) -> "LLMConfig":
+        """Read LLM_* variables (call load_dotenv() first). `provider` overrides LLM_PROVIDER. Empty or
+        unset values fall back to defaults; provider aliases (vllm -> openai) are normalised here."""
         e = os.environ.get
         p = (provider or e("LLM_PROVIDER") or "mock").strip().lower()
         p = _ALIASES.get(p, p)
@@ -72,6 +86,7 @@ class LLMConfig:
                    temperature=float(e("LLM_TEMPERATURE") or 0.0), timeout=float(e("LLM_TIMEOUT") or 120))
 
     def describe(self) -> str:
+        """One-line, secret-free summary for logs: "openai model=gemma-4-31B-it endpoint=http://...". Never prints the key."""
         if self.provider == "mock":
             return "mock (offline, deterministic)"
         return f"{self.provider} model={self.name or '?'}" + (f" endpoint={self.endpoint}" if self.endpoint else "")
@@ -82,9 +97,10 @@ def make_llm(provider: str | None = None, cfg: LLMConfig | None = None):
     from .llm import AnthropicLLM, MockLLM, OpenAICompatLLM
 
     cfg = cfg or LLMConfig.from_env(provider)
+    # The one place that maps config -> adapter. Add a new provider here and in llm.py, nowhere else.
     if cfg.provider == "mock":
         return MockLLM()
-    if cfg.provider == "ollama":
+    if cfg.provider == "ollama":  # same wire protocol as "openai"; just fill in Ollama's local defaults
         cfg.endpoint = cfg.endpoint or _OLLAMA_DEFAULT
         cfg.api_key = cfg.api_key or "ollama"
         cfg.provider = "openai"

@@ -27,6 +27,15 @@ from .core import Message, Session, ToolCall, group_turns
 
 @dataclass
 class TurnResult:
+    """Outcome of one user turn.
+
+    stopped_reason: "final"      the model answered (also used after the step budget forced an answer)
+                    "max_steps"  the model still wanted tools when the forced last call returned
+                    "loop"       the duplicate-call guard fired
+    events: the trace, a list of dicts with type "context" | "llm" | "tool"
+            e.g. {"type": "tool", "name": "search_kb", "args": {...}, "is_error": False, "latency": 0.0, ...}
+    """
+
     answer: str
     steps: int
     stopped_reason: str  # "final" | "max_steps" | "loop"
@@ -36,10 +45,20 @@ class TurnResult:
 
     @property
     def tool_names(self) -> list[str]:
+        """Tools called this turn in order, e.g. ["load_skill", "percent_change"]; handy in evals."""
         return [e["name"] for e in self.events if e["type"] == "tool"]
 
 
 class Agent:
+    """One agent = a model + a tool registry + a context policy + limits. The lead agent and every
+    subagent are instances of this same class, differing only in prompt, allowlist and budgets.
+
+    allow      tool-name allowlist (None = all tools the session may see)
+    max_steps  model calls allowed before an answer is forced
+    approver   callable(ToolCall) -> bool for tools with needs_approval
+    memory     if set, end_session() consolidates into it (subagents get None: no memory writes)
+    """
+
     def __init__(self, llm: LLM, registry: ToolRegistry, context: ContextBuilder, name: str = "lead",
                  allow: set[str] | None = None, max_steps: int = 8, approver=None, memory: MemoryStore | None = None):
         self.llm, self.registry, self.context = llm, registry, context
@@ -47,12 +66,15 @@ class Agent:
 
     # ---------------------------------------------------------------- tool execution
     def _run_calls(self, calls: list[ToolCall], session: Session, visible) -> list[ToolResult]:
+        """Execute one step's tool calls and return results in the SAME ORDER as `calls`.
+        Parallel only if there are several calls and every one is read-only; otherwise sequential."""
         by_name = {t.name: t for t in visible}
 
-        def run(c: ToolCall) -> ToolResult:
+        def run(c: ToolCall) -> ToolResult:  # runs inside a worker thread so a hung tool can be abandoned
             return self.registry.execute(c, session, visible, self.approver)
 
         def timeout_of(c: ToolCall) -> float:
+            """Per-tool limit; unknown/hidden tools return instantly with an error, so any value works."""
             return by_name[c.name].timeout_s if c.name in by_name else 5.0
 
         parallel = len(calls) > 1 and all(c.name in by_name and by_name[c.name].read_only for c in calls)
@@ -81,12 +103,20 @@ class Agent:
 
     # ------------------------------------------------------------------------ the loop
     def run_turn(self, session: Session, user_text: str) -> TurnResult:
+        """Handle one user message: loop model -> tools -> model until a final answer or a limit.
+
+        Example (trace of "What is the refund window?"):
+          step 1: model returns tool_call search_kb -> result appended
+          step 2: model returns text "30 days [refunds#1]" -> TurnResult(steps=2, stopped_reason="final")
+        Steps run 1..max_steps normally; step max_steps+1 is the forced-answer call (tools withheld).
+        """
         session.add(Message("user", user_text))
         events: list[dict] = []
-        seen: dict[str, str] = {}  # (name,args) -> result: repeated identical calls are wasted money
+        seen: dict[str, str] = {}  # "name{sorted-json-args}" -> result: repeated identical calls are wasted money
         dupes = tin = tout = 0
         for step in range(1, self.max_steps + 2):
-            last = step > self.max_steps
+            last = step > self.max_steps  # the extra, forced-answer step
+            # Recomputed EVERY step: a skill loaded in step N makes its tools visible in step N+1.
             visible = self.registry.visible(session, self.allow)
             ctx = self.context.build(session, visible, user_text)
             events.append({"type": "context", "step": step, "agent": self.name, **ctx.report})
@@ -96,11 +126,12 @@ class Agent:
             events.append({"type": "llm", "step": step, "agent": self.name, "latency": time.time() - t0,
                            "n_tool_calls": len(resp.tool_calls)})
 
-            if not resp.tool_calls or last:
+            if not resp.tool_calls or last:  # done; on the forced step any tool calls are ignored
                 session.add(Message("assistant", resp.text))
                 return TurnResult(resp.text, step, "max_steps" if last and resp.tool_calls else "final", events, tin, tout)
 
             session.add(Message("assistant", resp.text, tool_calls=resp.tool_calls))
+            # Split calls into duplicates (answered from `seen`, not re-run) and fresh ones.
             fresh: list[ToolCall] = []
             results: dict[str, ToolResult] = {}
             for c in resp.tool_calls:
@@ -113,15 +144,17 @@ class Agent:
             for c, r in zip(fresh, self._run_calls(fresh, session, visible)):
                 results[c.id] = r
                 seen[c.name + json.dumps(c.args, sort_keys=True)] = r.content
+            # Providers require exactly one tool message per call, in call order, even for duplicates.
             for c in resp.tool_calls:  # one tool message per call, same order as the calls
                 r = results[c.id]
                 session.add(Message("tool", r.content, tool_call_id=c.id, name=c.name))
                 events.append({"type": "tool", "step": step, "agent": self.name, "name": c.name, "args": c.args,
                                "is_error": r.is_error, "latency": r.latency, "preview": r.content[:80]})
+            # `dupes` accumulates over the whole turn: two repeats = the model is going in circles.
             if dupes >= 2:  # model is spinning; stop paying for it
                 session.add(Message("assistant", "I'm not making progress with these tools; here is what I have so far."))
                 return TurnResult(session.messages[-1].content, step, "loop", events, tin, tout)
-        raise AssertionError("unreachable")
+        raise AssertionError("unreachable")  # range covers max_steps+1, and the last step always returns
 
     # -------------------------------------------------------------------- session end
     def end_session(self, session: Session) -> None:
@@ -129,8 +162,9 @@ class Agent:
         leaves, never on the hot path (no latency cost, and extraction sees the whole session)."""
         if not self.memory:
             return
+        # Use the TRANSCRIPT, not messages: compaction may already have dropped early turns from the live window.
         users = [m.content for m in session.transcript if m.role == "user"]
         self.memory.extract_and_store(session.user_id, users)
-        if len(users) >= 2:
+        if len(users) >= 2:  # a single exchange is not worth an episodic note
             lines = [self.context.summarizer(g) for g in group_turns(session.transcript)[-5:]]
             self.memory.add(session.user_id, "Past session: " + " ".join(lines)[:400], kind="episodic", importance=0.3)

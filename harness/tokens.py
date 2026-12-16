@@ -6,4 +6,8 @@ the harness only calls `count_tokens`."""
 
 
 def count_tokens(text: str) -> int:
+    """Estimate tokens as ceil(chars / 4); empty text is 0, anything else at least 1.
+
+    count_tokens("") -> 0    count_tokens("hello") -> 2    count_tokens("x" * 400) -> 100
+    """
     return 0 if not text else max(1, (len(text) + 3) // 4)

@@ -44,6 +44,14 @@ Rules:
 
 @dataclass
 class Budget:
+    """Token limits for one model call. All counts use tokens.count_tokens (a heuristic).
+
+    max_input   ceiling for system + tools + messages. Set from the MODEL's context window minus
+                max_tokens of output and a safety margin (the demo vLLM server has 16,384 total).
+    *_cap       per-section ceilings, so one bloated section can't starve the rest.
+    keep_recent_tool_groups   how many newest turns keep their tool results verbatim.
+    """
+
     max_input: int = 6000
     memory_cap: int = 600
     skills_cap: int = 1200
@@ -53,7 +61,11 @@ class Budget:
 
 def extractive_summarizer(group: list[Message]) -> str:
     """Cheap deterministic summariser. Production: an LLM call with a 'preserve decisions,
-    entities, open questions' prompt. Kept pluggable via ContextBuilder(summarizer=...)."""
+    entities, open questions' prompt. Kept pluggable via ContextBuilder(summarizer=...).
+
+    Example output for a turn that used a tool:
+      "- User: What is the SLA uptime? | Assistant: According to the knowledge base: ... [tools: search_kb]"
+    """
     user = next((m.content for m in group if m.role == "user"), "")
     final = next((m.content for m in reversed(group) if m.role == "assistant" and not m.tool_calls), "")
     tools = [tc.name for m in group for tc in m.tool_calls]
@@ -63,6 +75,9 @@ def extractive_summarizer(group: list[Message]) -> str:
 
 @dataclass
 class BuiltContext:
+    """Exactly what one model call receives (`system`, `messages`, `tools`) plus a `report` of token
+    usage per section, which the agent records as a trace event."""
+
     system: SystemPrompt
     messages: list[Message]
     tools: list[ToolSpec]
@@ -70,14 +85,21 @@ class BuiltContext:
 
 
 class ContextBuilder:
+    """Assembles the prompt for each step. Stateless apart from the session it is handed: the only
+    mutation it makes is compaction (session.messages / summary), never the transcript."""
+
     def __init__(self, base_prompt: str = BASE_PROMPT, skills: SkillRegistry | None = None,
                  memory: MemoryStore | None = None, budget: Budget | None = None,
                  summarizer: Callable[[list[Message]], str] = extractive_summarizer):
+        """base_prompt: rules text (stable). skills/memory: optional; subagents pass neither, so they get
+        no catalog, no skill bodies and no <memory> (isolation). summarizer: turn-group -> one line."""
         self.base_prompt, self.skills, self.memory = base_prompt, skills, memory
         self.budget, self.summarizer = budget or Budget(), summarizer
 
     # ------------------------------------------------------------------ helpers
     def _stable(self) -> str:
+        """The cache-stable prefix: base rules + skill catalog. Must stay byte-identical across turns
+        (an eval guards this), so nothing per-user or per-turn may ever be added here."""
         s = self.base_prompt
         if self.skills and self.skills.skills:
             s += "\n\nAvailable skills (call load_skill(name) when one matches the task):\n" + self.skills.catalog()
@@ -85,14 +107,20 @@ class ContextBuilder:
 
     @staticmethod
     def _trim_tail(text: str, cap: int) -> str:
-        """Keep the most recent part when over cap (recent summary lines matter most)."""
+        """Keep the most recent part when over cap (recent summary lines matter most).
+        The `* 4` converts the token cap back to characters (inverse of the 4-chars/token heuristic)."""
         return text if count_tokens(text) <= cap else "..." + text[-cap * 4 :]
 
     def _render_skills(self, session: Session) -> str:
+        """"<skill>## Skill: name\nbody...</skill>" for skills the model has loaded, else "".
+        Lives in the DYNAMIC part: it changes mid-session when load_skill is called."""
         parts = [f"## Skill: {n}\n{self.skills.get(n).body}" for n in session.loaded_skills if self.skills and self.skills.get(n)]
         return self._trim_tail("<skill>\n" + "\n\n".join(parts) + "\n</skill>", self.budget.skills_cap) if parts else ""
 
     def _render_memories(self, session: Session, query: str) -> tuple[str, int]:
+        """Prefetch memories relevant to the user's message -> ("<memory>...</memory>", how_many).
+        Returns ("", 0) when nothing clears the relevance thresholds: no memory beats a wrong one.
+        Each line is neutralized because memory text may have come from untrusted tool output."""
         if not self.memory or not query:
             return "", 0
         # Auto-injected memories are SEMANTIC only: episodic summaries often contain stale facts
@@ -105,17 +133,21 @@ class ContextBuilder:
     def _view(self, session: Session) -> list[Message]:
         """Copy of live messages with OLD tool results replaced by stubs (step 1 of compaction)."""
         groups = group_turns(session.messages)
-        keep_from = max(0, len(groups) - self.budget.keep_recent_tool_groups)
+        keep_from = max(0, len(groups) - self.budget.keep_recent_tool_groups)  # index of the first group kept verbatim
         out: list[Message] = []
         for gi, g in enumerate(groups):
             for m in g:
                 if m.role == "tool" and gi < keep_from:
+                    # keep the message (and its id) so the assistant tool_call stays paired; blank only the payload
                     out.append(Message("tool", f"[result of {m.name} cleared to save context]", tool_call_id=m.tool_call_id, name=m.name))
                 else:
                     out.append(m)
         return out
 
     def _compact_oldest(self, session: Session) -> None:
+        """Fold the oldest whole turn into session.summary and drop it from the live window.
+        Order matters: (1) flush durable facts to memory, (2) summarise, (3) drop. Doing (3) first
+        would lose facts like "my codename is Falcon" forever."""
         groups = group_turns(session.messages)
         old = groups[0]
         if self.memory:  # memory flush: persist durable facts BEFORE they're summarised away
@@ -126,16 +158,24 @@ class ContextBuilder:
 
     # --------------------------------------------------------------------- main
     def build(self, session: Session, tools: list[ToolSpec], query: str) -> BuiltContext:
+        """Build the context for the next model call. `query` is the user's latest text (drives memory
+        prefetch). Side effect: may compact `session` until the messages fit.
+
+        Budget arithmetic:  messages_budget = max_input - (stable + skills + memory_cap + summary_cap + tools)
+        """
         b = self.budget
         stable = self._stable()
         skills_txt = self._render_skills(session)
         mem_txt, n_mem = self._render_memories(session, query)
         tools_tokens = sum(count_tokens(json.dumps(t.schema())) for t in tools)
-        # Reserve full caps for memory/summary (upper bounds) so compaction can't change system size.
+        # Reserve the FULL memory/summary caps (upper bounds) rather than their actual size: otherwise
+        # compaction would grow the summary, shrink the room for messages, and the loop below would chase its tail.
         fixed = count_tokens(stable) + count_tokens(skills_txt) + b.memory_cap + b.summary_cap + tools_tokens
         msg_budget = b.max_input - fixed
 
         view = self._view(session)
+        # Compact oldest-first until the messages fit. `+ 20 * len(tool_calls)` approximates the JSON of each
+        # call. `> 1` guarantees the newest turn is never dropped, even if it alone is over budget.
         while sum(count_tokens(m.content) + 20 * len(m.tool_calls) for m in view) > msg_budget and len(group_turns(session.messages)) > 1:
             self._compact_oldest(session)
             view = self._view(session)

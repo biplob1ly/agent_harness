@@ -32,6 +32,8 @@ default_llm = MockLLM  # zero-arg factory used when Harness(llm=None); evals swa
 
 @dataclass
 class Role:
+    """A subagent profile: its system prompt, the ONLY tools it may use, and its step budget."""
+
     prompt: str
     tools: set[str]
     max_steps: int = 3
@@ -45,6 +47,7 @@ ROLES = {
 
 
 def load_kb(path: Path = ROOT / "data" / "kb") -> HybridRetriever:
+    """Index every data/kb/*.md (chunk ids look like "refunds#1"). Runs at startup; re-run after editing docs."""
     chunks = []
     for p in sorted(path.glob("*.md")):
         chunks += chunk_markdown(p.stem, p.read_text())
@@ -52,8 +55,20 @@ def load_kb(path: Path = ROOT / "data" / "kb") -> HybridRetriever:
 
 
 class Harness:
+    """The assembled system: one lead Agent plus everything it shares (tools, memory, KB, skills).
+
+        h = Harness(llm=make_llm())
+        s = h.new_session("alice")
+        h.lead.run_turn(s, "What is the refund window for annual plans?").answer
+    """
+
     def __init__(self, llm: LLM | None = None, budget: Budget | None = None, memory_path: str = ":memory:",
                  kb: HybridRetriever | None = None, max_steps: int = 8, delegate_timeout: float | None = None):
+        """llm: model adapter (default: default_llm(), the MockLLM unless an eval swapped it).
+        budget: context limits for the lead. memory_path: SQLite file, ":memory:" = forgotten on exit.
+        kb: pre-built retriever (default: index data/kb). max_steps: lead's model-call limit per turn.
+        delegate_timeout: seconds one `delegate` call may take (None = 30 for mock, 240 for real models).
+        """
         self.llm = llm or default_llm()
         # A subagent makes several sequential model calls inside ONE tool call, so the tool timeout must
         # be sized to model latency: seconds for the mock, minutes for a remote 30B model (6-16 s per call).
@@ -74,17 +89,27 @@ class Harness:
         self.lead = Agent(self.llm, self.registry, self.context, "lead", max_steps=max_steps, memory=self.memory)
 
     def new_session(self, user_id: str) -> Session:
+        """Start a conversation for `user_id` (the key for memory isolation)."""
         return Session(user_id=user_id)
 
     def _delegate(self, args: dict, parent: Session) -> str:
+        """Implementation of the `delegate` tool: run a subagent to completion, return only its answer.
+        {"role": "researcher", "task": "find facts about refunds"} -> "Annual plans ... 30 days [refunds#1]"
+        """
         role = ROLES.get(args["role"])
         if role is None:
             return f"Error: unknown role '{args['role']}'. Roles: {', '.join(ROLES)}"
+        # Invariant, checked at runtime so a future edit to ROLES can't silently hand a subagent a
+        # side-effecting tool: subagents run unattended and in parallel threads.
         for t in role.tools:  # subagents may only hold read-only tools (they can run unattended and in parallel)
             assert self.registry.tools[t].read_only, f"{t} is not read-only"
+        # Isolation: own ContextBuilder (no memory, no skills), small budget, allowlist, and no `memory=`
+        # argument, so it cannot write memories. `delegate` is not in any role's tools, so no recursion.
         sub = Agent(self.llm, self.registry, ContextBuilder(base_prompt=role.prompt, budget=Budget(max_input=2500)),
                     name=f"sub:{args['role']}", allow=role.tools, max_steps=role.max_steps)
         session = Session(user_id=parent.user_id)  # fresh context; parent history is NOT shared
         res = sub.run_turn(session, args["task"])
+        # Keep the subagent's full trace on the PARENT session: the lead only sees `res.answer`, but evals
+        # and debugging need the working.
         parent.meta.setdefault("subagent_results", []).append(res)  # keep traces for observability/evals
         return res.answer

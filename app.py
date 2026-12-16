@@ -27,12 +27,13 @@ print(f"[llm: {cfg.describe()}]" + (f" [config: {env_file}]" if env_file else " 
 
 
 def ask(text: str) -> None:
+    """Run one turn and print the answer, plus (with --trace) each tool call and a one-line cost summary."""
     r = h.lead.run_turn(s, text)
     if a.trace:
         for e in r.events:
             if e["type"] == "tool":
                 print(f"     tool {e['name']}({e['args']}) -> {e['preview']!r}{' [ERROR]' if e['is_error'] else ''}")
-    ctx = [e for e in r.events if e["type"] == "context"][-1]
+    ctx = [e for e in r.events if e["type"] == "context"][-1]  # the LAST context event = size of the final model call
     print(f"bot> {r.answer}\n     [steps={r.steps} tools={r.tool_names} ctx={ctx['total']}/{ctx['budget']} tok, "
           f"llm_tokens in/out={r.input_tokens}/{r.output_tokens}]")
 
@@ -45,4 +46,5 @@ else:
         while True:
             ask(input("you> "))
     except (EOFError, KeyboardInterrupt):
-        h.lead.end_session(s); print("\nsession consolidated to memory.")
+        h.lead.end_session(s)  # runs on exit (not per turn): extracts durable facts into memory
+        print("\nsession consolidated to memory.")
