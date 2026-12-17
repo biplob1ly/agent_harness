@@ -27,6 +27,8 @@ from .skills import SkillRegistry
 from .tokens import count_tokens
 from .core import Session, ToolCall
 
+# Matches a CLOSING delimiter tag such as </memory>, </skill>, </tool_result>, </system> (any capitalisation).
+# Group 1 captures the tag name so neutralize() can re-emit it escaped as <\/memory>.
 _SPOOF = re.compile(r"</(memory|skill|tool_result|system)>", re.I)
 
 
@@ -51,14 +53,23 @@ class ToolSpec:
     max_result_tokens / timeout_s   output cap and wall-clock limit enforced by the registry / loop.
     """
 
+    # Identifier the model calls. e.g. "search_kb"
     name: str
+    # Prompt text the model reads to decide when to use it. e.g. "Search the product knowledge base. Use for any factual question ..."
     description: str
-    parameters: dict  # JSON schema
+    # JSON Schema of the arguments. e.g. {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    parameters: dict
+    # Implementation: fn(args, session) -> text. e.g. lambda a, s: str(safe_eval(a["expression"]))
     fn: Callable[[dict, Session], str]
+    # True = pure lookup, safe to run in parallel with others; False = has side effects, runs alone and in order.
     read_only: bool = True
+    # True = needs the user's go-ahead via the approver callback (irreversible actions).
     needs_approval: bool = False
+    # Skill that must be loaded first, else the tool is invisible. e.g. "data-analysis"
     requires_skill: str | None = None
+    # Output cap before head+tail truncation. e.g. 400 tokens (~1,600 chars)
     max_result_tokens: int = 400
+    # Wall-clock limit enforced by the agent loop. e.g. 10 seconds (delegate raises it)
     timeout_s: float = 10.0
 
     def schema(self) -> dict:
@@ -71,8 +82,11 @@ class ToolResult:
     """Text handed back to the model. is_error=True means the model should see it as a failure
     (it is still returned, not raised, so the model can retry)."""
 
+    # Text the model sees. e.g. "120" or "Error: missing required argument(s): query"
     content: str
+    # True for failures (tool crashed, bad args, hidden tool, unapproved). e.g. False
     is_error: bool = False
+    # Seconds the tool took (traced for performance work). e.g. 0.002
     latency: float = 0.0
 
 
@@ -123,12 +137,17 @@ class ToolRegistry:
             out, err = f"Error: {type(e).__name__}: {e}", True
         out = neutralize(out)  # sanitise BEFORE truncating, so a tag split by the cut can't slip through
         if count_tokens(out) > spec.max_result_tokens:  # keep head+tail, tell the model it was cut
-            keep = spec.max_result_tokens * 2  # chars: 2 * tokens per side = the whole budget at ~4 chars/token
+            # Head+tail truncation. We keep `keep` chars from the start AND from the end. With max_result_tokens=400:
+            # keep = 800 chars per side; 2 sides * 800 chars / 4 chars-per-token = 400 tokens, i.e. the cap again.
+            # Both ends survive because headers are at the start and conclusions/errors are often at the end.
+            # The marker states how many tokens were cut (total - cap) so the model knows to narrow its query.
+            keep = spec.max_result_tokens * 2
             out = out[:keep] + f"\n...[truncated {count_tokens(out) - spec.max_result_tokens} tokens; narrow your request]...\n" + out[-keep:]
         return ToolResult(out, err, time.time() - t0)
 
 
 # --------------------------------------------------------------------------- safe calculator
+# Whitelist of arithmetic operators safe_eval may apply (AST node type -> implementation). Anything else is rejected.
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
         ast.Pow: operator.pow, ast.Mod: operator.mod, ast.USub: operator.neg, ast.UAdd: operator.pos}
 
@@ -207,6 +226,8 @@ def build_default_tools(kb: HybridRetriever, memory: MemoryStore, skills: SkillR
         lambda a, s: _fmt(safe_eval(a["expression"]))))
     reg.register(ToolSpec("percent_change", "Percent change from an old value to a new value.",
         {"type": "object", "properties": {"old": {"type": "number"}, "new": {"type": "number"}}, "required": ["old", "new"]},
+        # percent change = (new - old) / old * 100; ":+.1f" prints a sign and one decimal. 120 -> 150 gives "+25.0%",
+        # 200 -> 150 gives "-25.0%". A zero baseline would divide by zero, so report "undefined" instead.
         lambda a, s: "undefined (old value is 0)" if float(a["old"]) == 0 else f"{(float(a['new']) - float(a['old'])) / float(a['old']) * 100:+.1f}%",
         requires_skill="data-analysis"))
     reg.register(ToolSpec("remember", "Save a durable fact or preference about the user for future sessions. Only for things "

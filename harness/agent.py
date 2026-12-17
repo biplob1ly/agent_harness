@@ -36,11 +36,17 @@ class TurnResult:
             e.g. {"type": "tool", "name": "search_kb", "args": {...}, "is_error": False, "latency": 0.0, ...}
     """
 
+    # Text shown to the user. e.g. "Annual plans can be refunded ... [refunds#1]."
     answer: str
+    # Model calls made this turn (the forced-answer call counts). e.g. 2 = one tool round + the answer
     steps: int
-    stopped_reason: str  # "final" | "max_steps" | "loop"
+    # Why the turn ended: "final" | "max_steps" | "loop" (see class docstring).
+    stopped_reason: str
+    # Trace: one dict per context build / model call / tool call, in order (see class docstring).
     events: list[dict] = field(default_factory=list)
+    # Prompt tokens summed over every model call this turn (cost). e.g. 1465
     input_tokens: int = 0
+    # Completion tokens summed over every model call this turn. e.g. 73
     output_tokens: int = 0
 
     @property
@@ -61,7 +67,12 @@ class Agent:
 
     def __init__(self, llm: LLM, registry: ToolRegistry, context: ContextBuilder, name: str = "lead",
                  allow: set[str] | None = None, max_steps: int = 8, approver=None, memory: MemoryStore | None = None):
+        # llm: model adapter, e.g. OpenAICompatLLM(...);  registry: all tools, e.g. build_default_tools(...);
+        # context: prompt builder for this agent (lead and subagents each have their own).
         self.llm, self.registry, self.context = llm, registry, context
+        # name: label in trace events, e.g. "lead" or "sub:researcher";  allow: tool allowlist, e.g. {"search_kb"} (None = all);
+        # max_steps: model calls before an answer is forced, e.g. 8;  approver: callable(ToolCall)->bool for needs_approval tools;
+        # memory: store written by end_session (None for subagents).
         self.name, self.allow, self.max_steps, self.approver, self.memory = name, allow, max_steps, approver, memory
 
     # ---------------------------------------------------------------- tool execution

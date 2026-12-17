@@ -52,11 +52,16 @@ class Budget:
     keep_recent_tool_groups   how many newest turns keep their tool results verbatim.
     """
 
+    # Ceiling for system + tools + messages of ONE call. e.g. 6000 on a 16k-window server (leaves room for output).
     max_input: int = 6000
+    # Max tokens of the <memory> block. e.g. 600 ~ 15 short facts
     memory_cap: int = 600
+    # Max tokens of loaded skill bodies. e.g. 1200 ~ two ~600-token skills
     skills_cap: int = 1200
+    # Max tokens of the rolling <summary>; the OLDEST lines are cut first. e.g. 500
     summary_cap: int = 500
-    keep_recent_tool_groups: int = 1  # older groups get their tool results cleared
+    # Newest N turns keep tool results verbatim; older turns' results become stubs. e.g. 1 = only the current turn
+    keep_recent_tool_groups: int = 1
 
 
 def extractive_summarizer(group: list[Message]) -> str:
@@ -78,10 +83,15 @@ class BuiltContext:
     """Exactly what one model call receives (`system`, `messages`, `tools`) plus a `report` of token
     usage per section, which the agent records as a trace event."""
 
+    # Stable + dynamic system text. e.g. SystemPrompt(stable="You are ...", dynamic="<memory>...</memory>")
     system: SystemPrompt
+    # Conversation after clearing/compaction (a copy: stubbing never touches session.messages).
     messages: list[Message]
+    # Tools visible this step (their schemas are counted in the budget).
     tools: list[ToolSpec]
-    report: dict  # observability: where did the tokens go?
+    # Tokens per section, for tracing. e.g. {"stable": 210, "dynamic": 40, "tools": 180, "messages": 330,
+    # "total": 760, "memories_injected": 1, "compactions": 0, "budget": 6000}
+    report: dict
 
 
 class ContextBuilder:
@@ -93,7 +103,9 @@ class ContextBuilder:
                  summarizer: Callable[[list[Message]], str] = extractive_summarizer):
         """base_prompt: rules text (stable). skills/memory: optional; subagents pass neither, so they get
         no catalog, no skill bodies and no <memory> (isolation). summarizer: turn-group -> one line."""
+        # base_prompt: rules text; skills: SkillRegistry or None; memory: MemoryStore or None (None = feature off).
         self.base_prompt, self.skills, self.memory = base_prompt, skills, memory
+        # budget: token limits (default Budget()); summarizer: turn-group -> one summary line.
         self.budget, self.summarizer = budget or Budget(), summarizer
 
     # ------------------------------------------------------------------ helpers
@@ -170,6 +182,8 @@ class ContextBuilder:
         tools_tokens = sum(count_tokens(json.dumps(t.schema())) for t in tools)
         # Reserve the FULL memory/summary caps (upper bounds) rather than their actual size: otherwise
         # compaction would grow the summary, shrink the room for messages, and the loop below would chase its tail.
+        # fixed = everything in the request except the messages. e.g. stable 210 + skills 0 + memory_cap 600 +
+        # summary_cap 500 + tools 180 = 1490, so with max_input 6000 the messages may use 4510 tokens.
         fixed = count_tokens(stable) + count_tokens(skills_txt) + b.memory_cap + b.summary_cap + tools_tokens
         msg_budget = b.max_input - fixed
 

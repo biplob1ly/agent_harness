@@ -10,4 +10,6 @@ def count_tokens(text: str) -> int:
 
     count_tokens("") -> 0    count_tokens("hello") -> 2    count_tokens("x" * 400) -> 100
     """
+    # (len + 3) // 4 is integer ceil(len / 4): 4 chars -> 1, 5 chars -> 2, 8 chars -> 2, 9 chars -> 3.
+    # English averages ~4 characters per token, hence the divisor. max(1, ...) keeps non-empty text >= 1.
     return 0 if not text else max(1, (len(text) + 3) // 4)

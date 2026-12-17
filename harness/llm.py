@@ -42,7 +42,9 @@ class AnthropicLLM:
     def __init__(self, model: str | None = None, max_tokens: int = 1024, api_key: str | None = None, base_url: str | None = None):
         import anthropic  # imported lazily so the harness works without the SDK
 
+        # client: SDK handle (built from the non-empty api_key/base_url only, else the SDK reads ANTHROPIC_API_KEY).
         self.client = anthropic.Anthropic(**{k: v for k, v in (("api_key", api_key), ("base_url", base_url)) if v})
+        # model: e.g. "claude-sonnet-5-5";  max_tokens: generation cap per call, e.g. 1024.
         self.model = model or "claude-sonnet-5-5"
         self.max_tokens = max_tokens
 
@@ -113,14 +115,20 @@ class OpenAICompatLLM:
     model answers in plain text and the agent simply never calls tools.
     """
 
-    RETRY_STATUS = {  # transient: timeout, rate limit, server errors. 400/401/404 are our bug: fail fast.
-        408, 429, 500, 502, 503, 504}
+    # HTTP statuses worth retrying (class attribute, shared by all instances). 408 timeout, 429 rate limited,
+    # 5xx server trouble. Everything else (400 bad request, 401 key, 404 model) is our bug, so fail fast.
+    RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 
     def __init__(self, endpoint: str, model: str, api_key: str = "dummy", max_tokens: int = 1024,
                  temperature: float = 0.0, timeout: float = 120.0, retries: int = 2):
         """endpoint: base URL INCLUDING /v1, e.g. "http://host:8000/v1". `timeout` is per HTTP request."""
+        # url: full request URL; rstrip avoids "//" when the endpoint ends in "/".
+        # e.g. "http://10.159.195.28:8000/v1/" -> "http://10.159.195.28:8000/v1/chat/completions"
         self.url = endpoint.rstrip("/") + "/chat/completions"
+        # model: name sent in every request, e.g. "gemma-4-31B-it";  api_key: sent as "Authorization: Bearer <key>";
+        # max_tokens: generation cap per call, e.g. 1024.
         self.model, self.api_key, self.max_tokens = model, api_key, max_tokens
+        # temperature: e.g. 0.0;  timeout: seconds per HTTP request, e.g. 120;  retries: EXTRA attempts after the first, e.g. 2 = 3 tries total.
         self.temperature, self.timeout, self.retries = temperature, timeout, retries
 
     @staticmethod
@@ -160,12 +168,14 @@ class OpenAICompatLLM:
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")[:500]
                 if e.code in self.RETRY_STATUS and attempt < self.retries:
+                    # Exponential backoff: wait 1.5 * 2**attempt seconds -> 1.5 s after the 1st failure, 3 s after
+                    # the 2nd. Doubling gives an overloaded server room to recover instead of hammering it.
                     time.sleep(1.5 * 2 ** attempt)
                     continue
                 raise LLMError(f"HTTP {e.code} from {self.url}: {body}") from None
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if attempt < self.retries:
-                    time.sleep(1.5 * 2 ** attempt)
+                    time.sleep(1.5 * 2 ** attempt)  # same backoff schedule as above
                     continue
                 raise LLMError(f"cannot reach {self.url}: {getattr(e, 'reason', e)}") from None
         raise AssertionError("unreachable")
@@ -204,6 +214,8 @@ class OpenAICompatLLM:
 
 
 # ================================================================================ Mock
+# A run of characters that can appear in an arithmetic expression: digits, dot, parentheses, whitespace and + - * / % ^.
+# findall() returns every such run; _math_expr keeps those containing a digit AND an operator, then takes the longest.
 _MATH = re.compile(r"[\d\.\(\)\s\+\-\*/%\^]+")
 
 

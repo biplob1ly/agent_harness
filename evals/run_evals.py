@@ -40,8 +40,11 @@ from harness.tools import neutralize  # noqa: E402
 class Check:
     """One assertion inside a case: a name, pass/fail, and a detail string shown on failure."""
 
+    # Human-readable assertion. e.g. "answer contains ('30 days',)"
     name: str
+    # Did it hold?
     ok: bool
+    # Extra info printed on failure. e.g. "missing ['30 days']"
     detail: str = ""
 
 
@@ -49,8 +52,11 @@ class Check:
 class Case:
     """A registered eval: `run()` returns its Checks. A case passes only if ALL its checks pass."""
 
+    # Unique name, also the --only filter key and report key. e.g. "kb_answer_cited"
     id: str
+    # Groups for the per-area summary. e.g. ["retrieval", "trajectory"]
     tags: list[str]
+    # The test body: builds a harness, runs turns, returns its Checks.
     run: Callable[[], list[Check]]
 
 
@@ -262,6 +268,8 @@ class LoopingLLM:
 
 class RampingLLM:
     """Calls a different tool each step (no duplicates) to hit max_steps rather than the loop guard."""
+    # Class attribute (shared counter): number of model calls so far, so each call builds a different
+    # expression ("1+1", "2+1", ...). e.g. 3 after three calls.
     n = 0
     def complete(self, system, messages, tools, force_text=False):
         """A new calculator expression every call ("1+1", "2+1", ...), so duplicates never trigger the loop guard."""

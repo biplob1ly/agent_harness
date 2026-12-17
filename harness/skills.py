@@ -26,9 +26,13 @@ class Skill:
     """A loaded SKILL.md. `description` is the catalog line (write it as "use when ..."); `body` is the
     full instructions; `tools` names tools that stay hidden until the skill is loaded."""
 
+    # Unique id used by load_skill. e.g. "data-analysis"
     name: str
+    # One line shown in the catalog; say WHEN to use it. e.g. "Use for percentage change, growth rates, ..."
     description: str
+    # Full instructions injected into the system prompt after load_skill. e.g. "1. Identify the OLD and NEW values ..."
     body: str
+    # Tools hidden until the skill is loaded. e.g. ["percent_change"]
     tools: list[str]
 
 
@@ -51,6 +55,7 @@ class SkillRegistry:
 
     def __init__(self, max_catalog: int = 8):
         self.skills: dict[str, Skill] = {}
+        # max_catalog: most catalog lines listed before switching to retrieval shortlisting. e.g. 8
         self.max_catalog = max_catalog
         self._index: HybridRetriever | None = None
 

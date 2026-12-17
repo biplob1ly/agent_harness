@@ -34,8 +34,11 @@ default_llm = MockLLM  # zero-arg factory used when Harness(llm=None); evals swa
 class Role:
     """A subagent profile: its system prompt, the ONLY tools it may use, and its step budget."""
 
+    # System prompt of the subagent; the "ROLE: researcher" marker is also what MockLLM keys on.
     prompt: str
+    # The ONLY tool names it may call (all must be read_only). e.g. {"search_kb"}
     tools: set[str]
+    # Model-call limit for the subagent; small because subtasks are narrow. e.g. 3
     max_steps: int = 3
 
 
@@ -69,10 +72,13 @@ class Harness:
         kb: pre-built retriever (default: index data/kb). max_steps: lead's model-call limit per turn.
         delegate_timeout: seconds one `delegate` call may take (None = 30 for mock, 240 for real models).
         """
+        # llm: model adapter shared by the lead and every subagent.
         self.llm = llm or default_llm()
         # A subagent makes several sequential model calls inside ONE tool call, so the tool timeout must
         # be sized to model latency: seconds for the mock, minutes for a remote 30B model (6-16 s per call).
         self.delegate_timeout = delegate_timeout or (30.0 if isinstance(self.llm, MockLLM) else 240.0)
+        # kb: knowledge-base retriever (search_kb);  memory: long-term store shared by all users, scoped by user_id in SQL;
+        # skills: catalog of SKILL.md files;  (registry, context and lead are created below).
         self.kb = kb or load_kb()
         self.memory = MemoryStore(memory_path)
         self.skills = SkillRegistry().load_dir(ROOT / "skills")

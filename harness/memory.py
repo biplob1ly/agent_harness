@@ -27,6 +27,10 @@ from dataclasses import dataclass
 from .retrieval import Chunk, HashEmbedder, HybridRetriever, tokenize
 
 DAY = 86400.0
+# Finds "my <slot> is|are|was <value>" in a sentence. Group 1 = slot (1-31 letters/spaces, lazy so it stops at the
+# first "is/are/was"); group 2 = value (everything up to punctuation or end of line).
+#   "my favorite language is Rust."  -> ("favorite language", "Rust")
+#   "My home city was Austin, then..." -> ("home city", "Austin")      "my dog is" -> no match (empty value)
 _FACT = re.compile(r"\bmy ([a-z][a-z ]{1,30}?) (?:is|are|was) ([^.,;!?\n]+)", re.I)
 
 
@@ -36,13 +40,21 @@ class Memory:
     memories have key=None. `last_used` feeds recency decay and is refreshed when a duplicate is re-added.
     """
 
+    # SQLite primary key. e.g. 7
     id: int
+    # Owner; every query filters on it. e.g. "alice"
     user_id: str
+    # "semantic" (durable fact, auto-injected) or "episodic" (past-session note, only via `recall`).
     kind: str
+    # The remembered sentence. e.g. "user's favorite language is Rust"
     text: str
+    # Slot name for supersede; None for free text. e.g. "favorite language"
     key: str | None
+    # 0..1 weight in ranking; bumped +0.1 (max 1.0) whenever a duplicate is re-stored. e.g. 0.6
     importance: float
+    # Unix time of first write (seconds). e.g. 1765724000.0
     created: float
+    # Unix time of last write/re-store; drives recency decay. e.g. 1765724000.0
     last_used: float
 
 
@@ -71,9 +83,13 @@ class MemoryStore:
     """
 
     def __init__(self, path: str = ":memory:", half_life_days: float = 30.0):
+        # db: SQLite connection; path ":memory:" = RAM only, "memory.sqlite" = persists. check_same_thread=False
+        # because subagent threads share it (the lock below serialises access).
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = threading.RLock()  # subagents run in threads
+        # half_life: days for a memory's recency weight to halve. e.g. 30 -> unused for 30 days = x0.5, 60 days = x0.25.
         self.half_life = half_life_days
+        # embedder: shared vectorizer for the per-user indexes (so dedupe and search use the same space).
         self.embedder = HashEmbedder()
         # user_id -> (index, {chunk_id: Memory}); popped on every write so the next read rebuilds it
         self._retrievers: dict[str, tuple[HybridRetriever, dict[str, Memory]] | None] = {}
@@ -102,6 +118,8 @@ class MemoryStore:
                 self.db.execute("UPDATE mem SET active=0 WHERE user_id=? AND key=? AND active=1", (user_id, key))
             else:  # dedupe near-identical free-text memories instead of storing twice
                 for m, hit in self._nearest(user_id, text):
+                    # cosine of unit vectors = cos(angle): 1.0 identical direction, 0 unrelated. > 0.9 = near-duplicate wording
+                    # ("my editor is vim" vs "my editor is vim."), so refresh the old row instead of storing a twin.
                     if hit.cosine > 0.9:
                         self.db.execute("UPDATE mem SET last_used=?, importance=MIN(1.0, importance+0.1) WHERE id=?", (now, m.id))
                         self._retrievers.pop(user_id, None)
@@ -168,8 +186,15 @@ class MemoryStore:
                 m = mems[h.chunk.id]
                 if kinds and m.kind not in kinds:
                     continue
+                # relevance: average of two 0..1 signals. bm25/(bm25+3) is a saturating squash: raw BM25 is
+                # unbounded, this maps 0->0, 3->0.5, 9->0.75 so it is comparable with cosine.
                 relevance = 0.5 * h.cosine + 0.5 * (h.bm25 / (h.bm25 + 3))
+                # recency: exponential half-life decay. Age in days = seconds / DAY; each `half_life` days halves it.
+                # age 0 -> 1.0, 30 d -> 0.5, 60 d -> 0.25 (with half_life=30).
                 recency = 0.5 ** ((now - m.last_used) / DAY / self.half_life)
+                # Final score: relevance scaled by a multiplier in [0.6, 1.0]. A stale, unimportant memory still keeps
+                # 60% of its relevance; a fresh important one gets 100%. Worked example: cosine 0.8, bm25 3
+                # -> relevance 0.65; recency 0.5, importance 0.6 -> multiplier 0.6+0.1+0.12 = 0.82 -> score 0.533.
                 scored.append((m, relevance * (0.6 + 0.2 * recency + 0.2 * m.importance)))
             scored.sort(key=lambda x: -x[1])
             return scored[:k]

@@ -66,12 +66,19 @@ def load_dotenv(path: str | Path | None = None, override: bool = False) -> Path 
 class LLMConfig:
     """Resolved model settings. Plain data so tests and CLIs can build or tweak one directly."""
 
+    # Which adapter: "mock" | "openai" | "ollama" | "anthropic" (aliases normalised). From LLM_PROVIDER.
     provider: str = "mock"
+    # Base URL including /v1 for OpenAI-style servers. e.g. "http://10.159.195.28:8000/v1". From LLM_ENDPOINT.
     endpoint: str = ""
+    # Model id exactly as the server lists it. e.g. "gemma-4-31B-it" or "gemma4:31b". From LLM_NAME.
     name: str = ""
+    # Bearer token; any text for servers without auth. e.g. "dummy". From LLM_API_KEY. Never printed.
     api_key: str = ""
+    # Cap on tokens generated per call (NOT the context window). e.g. 1024. From LLM_MAX_TOKENS.
     max_tokens: int = 1024
+    # Sampling randomness: 0 = most deterministic (best for evals), ~1 = varied. e.g. 0.0. From LLM_TEMPERATURE.
     temperature: float = 0.0
+    # Seconds to wait for ONE HTTP response. e.g. 120. From LLM_TIMEOUT. (Big models can need 10+ s per call.)
     timeout: float = 120.0
 
     @classmethod

@@ -20,7 +20,10 @@ from dataclasses import dataclass, field
 
 from .tokens import count_tokens
 
+# A "word" = a maximal run of lowercase letters/digits ("api-key" -> "api", "key"; "30-day" -> "30", "day").
 _TOKEN = re.compile(r"[a-z0-9]+")
+# Stop-words: very common words that carry no topic signal. Dropping them keeps them from dominating BM25
+# and the hashed vectors (e.g. "what is the refund window" -> ["refund", "window"]).
 STOP = set(
     "a an the of to in on for and or is are was were be been it its this that with as at by from "
     "what whats how do does did i me my we you your can will should about which who when".split()
@@ -51,9 +54,13 @@ def tokenize(text: str) -> list[str]:
 class Chunk:
     """A retrievable passage. `text` already carries its heading path (see chunk_markdown)."""
 
-    id: str  # e.g. "refunds#1" - doubles as the citation key
+    # Unique id, "<doc_id>#<n>"; doubles as the citation key the model quotes. e.g. "refunds#1"
+    id: str
+    # Source document (file stem). e.g. "refunds"
     doc_id: str
+    # Searchable text WITH its heading prefix. e.g. "Refund Policy > Annual plans: Annual subscriptions ... 30 days."
     text: str
+    # Free-form extras. e.g. {"title": "Refund Policy"}
     meta: dict = field(default_factory=dict)
 
 
@@ -106,12 +113,20 @@ class BM25:
     """
 
     def __init__(self, docs: list[list[str]], k1: float = 1.4, b: float = 0.75):
+        # docs: token lists, one per document. k1: term-frequency saturation (higher = repeats matter longer),
+        # typical 1.2-2.0;  b: length normalisation, 0..1 (0.75 standard).
         self.docs, self.k1, self.b = docs, k1, b
+        # tf[i][term] = how many times `term` occurs in document i. e.g. tf[0]["refund"] == 2
         self.tf = [Counter(d) for d in docs]
+        # avgdl: average document length in tokens. e.g. docs of 10, 20 and 30 tokens -> 20.0
         self.avgdl = (sum(len(d) for d in docs) / len(docs)) if docs else 0.0
+        # df[term] = number of documents containing the term (set(d) so repeats within one doc count once).
         df = Counter(t for d in docs for t in set(d))
         n = len(docs)
-        # "+1" inside the log keeps idf positive even for terms in most docs (small corpora).
+        # idf (inverse document frequency): rare terms are more informative than common ones.
+        #   idf = ln(1 + (n - df + 0.5) / (df + 0.5))        (n = number of documents, df as above; +0.5 smooths zeros)
+        # n=3: term in 1 doc -> ln(1 + 2.5/1.5) = 0.98;  in 3 docs -> ln(1 + 0.5/3.5) = 0.13. A word that is in EVERY
+        # document still scores slightly > 0 thanks to the leading "1 +" (the classic formula can go negative).
         self.idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
 
     def scores(self, query: list[str]) -> list[float]:
@@ -121,7 +136,13 @@ class BM25:
             s = 0.0
             for t in set(query):  # set(): a repeated query word must not double-count
                 if t in tf:
-                    f = tf[t]
+                    f = tf[t]  # occurrences of the term in this doc
+                    # BM25 term score = idf * f*(k1+1) / (f + k1*(1 - b + b*len/avgdl)):
+                    #  - numerator/denominator saturate: the 5th repeat of a word adds far less than the 1st (limit k1+1);
+                    #  - the length factor (1 - b + b*len/avgdl) is 1 for an average doc, >1 for a long one (penalised
+                    #    because long docs mention words by chance), <1 for a short one (boosted).
+                    # Example: idf 0.98, f=2, k1=1.4, average length -> 0.98 * 2*2.4 / (2+1.4) = 1.38.
+                    # `or 1` avoids division by zero on an empty corpus.
                     s += self.idf[t] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * len(d) / (self.avgdl or 1)))
             out.append(s)
         return out
@@ -131,6 +152,7 @@ class HashEmbedder:
     """Offline stand-in for an embedding model (word + char-trigram feature hashing)."""
 
     def __init__(self, dim: int = 512):
+        # dim: number of hash buckets = vector length. More buckets = fewer collisions but bigger vectors. e.g. 512
         self.dim = dim
 
     def embed(self, text: str) -> list[float]:
@@ -142,7 +164,12 @@ class HashEmbedder:
         for tok in tokenize(text):
             feats = [("w", tok)] + [("c", tok[i : i + 3]) for i in range(max(1, len(tok) - 2))]
             for kind, f in feats:
+                # h: a stable 64-bit hash of the feature (blake2b, NOT Python's hash(), which changes per process).
                 h = int.from_bytes(hashlib.blake2b(f"{kind}:{f}".encode(), digest_size=8).digest(), "big")
+                # Feature hashing ("hashing trick"): the low bits pick the bucket (h % dim); the top bit (h >> 63)
+                # picks +1 or -1 so unrelated features that collide tend to cancel instead of always adding up.
+                # Whole words weigh 1.0, trigrams 0.5, so exact word matches dominate fuzzy trigram overlap.
+                # e.g. "refunds" -> features w:refund, c:ref, c:efu, c:fun, c:und (stemmed first, then trigrams).
                 v[h % self.dim] += (1.0 if (h >> 63) & 1 else -1.0) * (1.0 if kind == "w" else 0.5)
         n = math.sqrt(sum(x * x for x in v)) or 1.0  # L2-normalise so a dot product IS cosine similarity
         return [x / n for x in v]
@@ -157,10 +184,14 @@ def _cos(a: list[float], b: list[float]) -> float:
 class Hit:
     """One search result with the raw signals, so callers can threshold on them."""
 
+    # The matched passage.
     chunk: Chunk
-    rrf: float  # fused rank score (for ordering only)
-    bm25: float  # raw lexical score
-    cosine: float  # raw vector similarity
+    # Fused rank score: sum of 1/(rrf_k + rank) over rankings. ORDERING ONLY, not a confidence. e.g. 0.0328 (rank 1 in both)
+    rrf: float
+    # Raw BM25 score: 0 = no shared words; ~1+ = a real match, unbounded above. e.g. 3.41
+    bm25: float
+    # Raw cosine similarity of unit vectors, -1..1 (here mostly 0..1). e.g. 0.62
+    cosine: float
 
 
 class HybridRetriever:
@@ -182,6 +213,8 @@ class HybridRetriever:
         """
         if not self.chunks:
             return []
+        # Three parallel lists indexed by chunk position: bm (lexical score), cs (cosine). `order_*` are chunk indexes
+        # sorted best-first; a chunk's RANK is its position in that list (0 = best).
         bm = self.bm25.scores(tokenize(query))
         qv = self.embedder.embed(query)
         cs = [_cos(qv, v) for v in self.vecs]
@@ -191,6 +224,11 @@ class HybridRetriever:
         if mode in ("hybrid", "bm25"):
             for r, i in enumerate(order_bm):
                 if bm[i] > 0:  # a zero-score doc has no lexical "vote"
+                    # Reciprocal Rank Fusion: each ranking adds 1/(rrf_k + rank), rank counted from 1 (r + 1).
+                    # rrf_k=60 flattens the curve: rank 1 -> 1/61 = 0.0164, rank 2 -> 0.0161, rank 10 -> 0.0143, so a
+                    # big agreement across rankings beats one lone top spot.
+                    # Example: rank 1 in BOTH lists -> 2/61 = 0.0328; rank 1 in one and rank 10 in the other
+                    # -> 1/61 + 1/70 = 0.0307; rank 1 in one and absent from the other -> 0.0164.
                     rrf[i] += 1 / (rrf_k + r + 1)
         if mode in ("hybrid", "dense"):
             for r, i in enumerate(order_cs):
